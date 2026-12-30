@@ -52,12 +52,20 @@
           <button type="button" class="almanach-btn almanach-zoom-btn" data-action="zoomIn" title="Zoom In">
             <i class="fa-solid fa-magnifying-glass-plus"></i>
           </button>
+          {{#if isInteractiveEligible}}
+          <button type="button" class="almanach-btn almanach-interactive-btn {{#if isInteractiveView}}active{{/if}}" data-action="toggleInteractive" title="Interactive view: the document scrolls and behaves like a browser tab (live search, filters, collapsibles, scroll-spy, print). Click to switch between interactive and classic scaled view; the choice is remembered per page, per client.">
+            <i class="fa-solid fa-bolt"></i>
+            <span class="btn-label">Interactive</span>
+          </button>
+          {{/if}}
         </div>
 
+        {{#unless isInteractiveView}}
         <button type="button" class="almanach-btn almanach-fit-btn" data-action="toggleFitMode" title="{{#if isFitWidth}}Currently: Fit to Width (click for Fit Whole Page){{else}}Currently: Fit Whole Page (click for Fit to Width){{/if}}">
           <i class="fa-solid {{#if isFitWidth}}fa-arrows-left-right{{else}}fa-expand{{/if}}"></i>
           <span class="btn-label">{{#if isFitWidth}}Fit Width{{else}}Fit Page{{/if}}</span>
         </button>
+        {{/unless}}
         {{/if}}
 
         {{#if isEditable}}

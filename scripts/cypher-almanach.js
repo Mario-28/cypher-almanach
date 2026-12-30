@@ -4,10 +4,13 @@
  * Raw HTML is stored in a document FLAG (`page.flags["cypher-almanach"].rawHtml`),
  * bypassing Foundry's automatic HTMLField sanitizer.
  *
- * Rendering uses a same-origin `srcdoc` iframe with fit-width (default)/fit-page
- * modes, manual zoom, and click-and-drag panning of the rendered content. Because
- * the native window-header is hidden (frameless design), dragging the window is
- * re-implemented manually on the custom `.almanach-header` bar.
+ * Rendering uses a same-origin `srcdoc` iframe. Static pages render scaled
+ * (fit-width/fit-page, manual zoom, click-and-drag panning); pages holding
+ * scripts (uploaded interactive HTML docs, the Scene Workbench) render in a
+ * native-scrolling "interactive" viewport so the document's own UI behaves
+ * like a browser tab. Because the native window-header is hidden (frameless
+ * design), dragging the window is re-implemented manually on the custom
+ * `.almanach-header` bar.
  */
 
 const MODULE_ID = "cypher-almanach";
@@ -137,6 +140,8 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
       zoomReset: CypherAlmanachSheet.#onZoomReset,
       toggleOverflowMenu: CypherAlmanachSheet.#onToggleOverflowMenu,
       saveContent: CypherAlmanachSheet.#onSaveContent,
+      toggleInteractive: CypherAlmanachSheet.#onToggleInteractive,
+      updateDocName: CypherAlmanachSheet.#onUpdateDocName,
       copyUuid: CypherAlmanachSheet.#onCopyUuid,
       configureOwnership: CypherAlmanachSheet.#onConfigureOwnership,
       toggleCypherBar: CypherAlmanachSheet.#onToggleCypherBar,
@@ -217,6 +222,14 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
     context.activePage = activePage;
     context.activePageRawHtml = getPageRawHtml(activePage);
 
+    /* Interactive view: scripted/uploaded HTML documents render in a native
+     * scrolling viewport so their own UI (search, filters, collapsibles,
+     * scroll-spy, print) works. Eligible = script tags present; the view can
+     * be toggled per page and the choice is remembered per client. */
+    context.isInteractiveEligible = !!activePage && this._isInteractiveEligible(context.activePageRawHtml || "");
+    context.isInteractiveView = !!context.isPreviewMode && context.isInteractiveEligible &&
+      this._isInteractiveView(activePage?.id, context.activePageRawHtml || "");
+
     return context;
   }
 
@@ -284,6 +297,31 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
           }
         });
       }
+    }
+
+    /* Editor save plumbing (WYSIWYG + code): dirty tracking with a pulsing
+     * unsaved-indicator on the Save button, and Ctrl/Cmd+S as a save
+     * shortcut. Listeners live on the editor elements, which are rebuilt on
+     * every render, so no duplicate-binding guard is needed. */
+    if (this._editorMode === "wysiwyg" || this._editorMode === "code") {
+      const saveBtn = htmlEl.querySelector(".almanach-save-btn");
+      const markDirty = () => {
+        this._editorDirty = true;
+        saveBtn?.classList.add("dirty");
+      };
+      const onSaveShortcut = async (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key?.toLowerCase() === "s") {
+          e.preventDefault();
+          await this._saveCurrentEditors({ toPreview: true });
+        }
+      };
+      const wysEd = htmlEl.querySelector(".almanach-wysiwyg-editor");
+      wysEd?.addEventListener("input", markDirty);
+      wysEd?.addEventListener("keydown", onSaveShortcut);
+      const codeEd = htmlEl.querySelector(".almanach-raw-editor");
+      codeEd?.addEventListener("input", markDirty);
+      codeEd?.addEventListener("keydown", onSaveShortcut);
+      if (this._editorDirty) saveBtn?.classList.add("dirty");
     }
 
     this._bindUploadHandlers(htmlEl);
@@ -915,8 +953,19 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
     const iframe = document.createElement("iframe");
     iframe.className = "almanach-rendered-iframe";
     iframe.setAttribute("frameborder", "0");
-    iframe.setAttribute("scrolling", "no");
     container.appendChild(iframe);
+
+    /* Scripted/uploaded HTML documents (interactive compendium sheets like
+     * the Gun Mage type, the Scene Workbench) get a native-scrolling
+     * viewport instead of the scaled/panned static rendering — their own
+     * UI (sticky header, live search, collapsibles, scroll-spy, to-top,
+     * print) only works when the document scrolls like a browser tab. */
+    if (this._isInteractiveView(page?.id, rawHtml)) {
+      this._renderInteractiveView(container, iframe, rawHtml, page);
+      return;
+    }
+
+    iframe.setAttribute("scrolling", "no");
 
     const fitToContainer = () => {
       try {
@@ -997,6 +1046,66 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
   }
 
   /**
+   * "Interactive" rendering for scripted uploaded docs: the iframe fills the
+   * container at native CSS size and scrolls internally, so the document's
+   * own UI behaves like a browser tab. Zoom uses CSS zoom on the iframe's
+   * root (reflows, keeps widgets usable). No transform scaling, no
+   * click-panning — mousedown belongs to the document (text selection,
+   * sliders, buttons). Cypher triggers, Foundry content links, image menu
+   * and the Scene Workbench autosave are still bound (same-origin).
+   */
+  _renderInteractiveView(container, iframe, rawHtml, page) {
+    container.classList.add("interactive");
+    iframe.classList.add("interactive");
+    iframe.style.width = "100%";
+    iframe.style.height = "100%";
+    iframe.style.position = "relative";
+    iframe.style.transform = "none";
+
+    const applyZoom = () => {
+      try {
+        const idoc = iframe.contentDocument;
+        if (idoc?.documentElement) {
+          // Only touch zoom when actually zoomed — at 100% an explicit zoom
+          // value can disturb sticky/fixed layout in some engines.
+          const z = this._zoomFactor || 1;
+          idoc.documentElement.style.zoom = z === 1 ? "" : String(z);
+        }
+      } catch (err) {
+        console.warn("Cypher Almanach | Unable to apply interactive zoom", err);
+      }
+      // Coordinate conversion factor for the image context-menu math.
+      this._currentScale = this._zoomFactor || 1;
+      const zoomLabel = this.element?.querySelector(".almanach-zoom-level");
+      if (zoomLabel) zoomLabel.textContent = `${Math.round(this._zoomFactor * 100)}%`;
+    };
+
+    iframe.addEventListener("load", () => {
+      const idoc = iframe.contentDocument;
+      /* Deliberately NO overflow overrides: the iframe scrolls natively.
+       * Forcing overflow on <body> would turn it into a scroll container
+       * that never scrolls, which swallows position:sticky / fixed menus
+       * inside the document (they stick to the body instead of the
+       * viewport). Same reason the anchor handler scrolls the document
+       * itself rather than tweaking overflow. */
+      try {
+        if (idoc) this._bindCypherDomEvents(idoc);
+      } catch (err) {
+        console.warn("Cypher Almanach | Unable to bind Cypher triggers inside iframe", err);
+      }
+      try {
+        this._setupWorkbenchAutosave(iframe, page);
+      } catch (err) {
+        console.warn("Cypher Almanach | Unable to start workbench autosave", err);
+      }
+      applyZoom();
+      this._currentFitFn = applyZoom;
+    }, { once: true });
+
+    iframe.srcdoc = rawHtml;
+  }
+
+  /**
    * Enable click-and-hold panning: left mouse button down + drag over the
    * rendered content scrolls the container. Listeners are attached directly to
    * the iframe's own same-origin document (rather than an overlay), so buttons
@@ -1071,7 +1180,209 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
     }
   }
 
+  /* -------------------------------------------- */
+  /*  Interactive view (scripted uploaded docs)    */
+  /* -------------------------------------------- */
+
+  /** Pages holding <script> tags are "interactive documents". */
+  _isInteractiveEligible(rawHtml) {
+    return !!rawHtml && /<script[\s>]/i.test(rawHtml);
+  }
+
+  /**
+   * Per-client view preference (localStorage `almanach-interactive-<pageId>`).
+   * Scripted docs default to the interactive viewport; the toolbar toggle
+   * can force the classic scaled view ("off") per page.
+   */
+  _isInteractiveView(pageId, rawHtml) {
+    if (!this._isInteractiveEligible(rawHtml)) return false;
+    let pref = null;
+    try {
+      pref = pageId ? localStorage.getItem(`almanach-interactive-${pageId}`) : null;
+    } catch {
+      pref = null;
+    }
+    return pref !== "off";
+  }
+
+  /* -------------------------------------------- */
+  /*  Unsaved-changes gate + editor save           */
+  /* -------------------------------------------- */
+
+  _enterMode(mode) {
+    this._editorDirty = false;
+    this._editorMode = mode;
+    this.render(true);
+  }
+
+  /**
+   * Guard for leaving an editor (mode switch, page switch, upload, close)
+   * with unsaved work. Offers Save & Continue / Discard / Cancel; `after()`
+   * runs only when the exit was confirmed (and a chosen save succeeded).
+   * Never renders by itself — `after` owns the follow-up render.
+   */
+  async _gateUnsavedChanges(after) {
+    const inEditor = this._editorMode === "wysiwyg" || this._editorMode === "code";
+    if (!this._editorDirty || !inEditor) {
+      await after();
+      return;
+    }
+
+    let choice;
+    try {
+      choice = await Dialog.wait({
+        title: "Unsaved Changes",
+        content: `<p>This page has <strong>unsaved edits</strong>. Save them before continuing?</p>`,
+        buttons: {
+          save: {
+            icon: '<i class="fa-solid fa-floppy-disk"></i>',
+            label: "Save & Continue",
+            callback: () => "save"
+          },
+          discard: {
+            icon: '<i class="fa-solid fa-trash"></i>',
+            label: "Discard",
+            callback: () => "discard"
+          },
+          cancel: {
+            icon: '<i class="fa-solid fa-xmark"></i>',
+            label: "Cancel",
+            callback: () => "cancel"
+          }
+        },
+        default: "save",
+        close: () => "cancel"
+      });
+    } catch {
+      choice = "cancel";
+    }
+
+    if (choice === "cancel") return;
+    if (choice === "save") {
+      const ok = await this._saveCurrentEditors({ toPreview: false, render: false });
+      if (!ok) return; // save failed — stay put
+    }
+    this._editorDirty = false;
+    await after();
+  }
+
+  /**
+   * Persist the current editors (WYSIWYG div or code textarea) into the
+   * active page's rawHtml flag, picking up the document name / page title
+   * inputs while at it. With `toPreview` (default) the sheet drops back to
+   * preview after a successful save, matching the Save button's behavior.
+   * Returns true when the write succeeded.
+   */
+  async _saveCurrentEditors({ toPreview = true, render = true } = {}) {
+    if (!this._isEffectivelyEditable || !this._activePageId) return false;
+    const htmlEl = this.element;
+    const pageTitleInput = htmlEl.querySelector(".almanach-page-title-input");
+    const docNameInput = htmlEl.querySelector(".almanach-doc-name-input");
+
+    if (docNameInput && docNameInput.value.trim() && docNameInput.value.trim() !== this.document.name) {
+      await this.document.update({ name: docNameInput.value.trim() });
+    }
+
+    let newContent = null;
+    if (this._editorMode === "code") {
+      const textarea = htmlEl.querySelector(".almanach-raw-editor");
+      if (textarea) newContent = textarea.value;
+    } else if (this._editorMode === "wysiwyg") {
+      const wysiwyg = htmlEl.querySelector(".almanach-wysiwyg-editor");
+      if (wysiwyg) newContent = wysiwyg.innerHTML;
+    }
+
+    const doc = this.document;
+    const page = doc.pages.get(this._activePageId);
+    if (!page) return false;
+    const extraUpdates = {};
+    if (pageTitleInput && pageTitleInput.value.trim()) extraUpdates["name"] = pageTitleInput.value.trim();
+
+    try {
+      if (newContent !== null) {
+        await setPageRawHtml(page, newContent, extraUpdates);
+      } else if (Object.keys(extraUpdates).length) {
+        await page.update(extraUpdates);
+      }
+    } catch (err) {
+      console.error("Cypher Almanach | Save failed", err);
+      ui.notifications.error("Failed to save page — see the console (F12) for details.");
+      return false;
+    }
+
+    ui.notifications.info(game.i18n.localize("CYPHER_ALMANACH.Notifications.Saved"));
+    this._editorDirty = false;
+    if (toPreview) {
+      this._editorMode = "preview";
+      this._zoomFactor = 1;
+    }
+    if (render) this.render(true);
+    return true;
+  }
+
   _bindCypherDomEvents(container) {
+    // Foundry content links embedded in uploaded docs (a.content-link
+    // [data-uuid]): open the referenced journal/item sheet in Foundry
+    // instead of letting the iframe navigate. Delegated, so links rendered
+    // by the document's own scripts are covered too.
+    container.addEventListener("click", (e) => {
+      const link = e.target?.closest?.("a[data-uuid]");
+      if (!link) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const uuid = link.getAttribute("data-uuid");
+      if (!uuid) return;
+      fromUuid(uuid).then((doc) => {
+        if (!doc) {
+          ui.notifications.warn(`Linked document not found: ${uuid}`);
+          return;
+        }
+        doc.sheet?.render?.(true);
+      }).catch((err) => console.warn("Cypher Almanach | Failed to open linked document", err));
+    });
+
+    // In-document anchors (a[href^="#"], e.g. TOC / deep links inside
+    // uploaded docs): the preview has no single native scroller — the module
+    // container scrolls in scaled mode (iframe is overflow:hidden and sized
+    // to full content height, so anchor navigation has nothing to scroll)
+    // while the iframe scrolls itself in interactive mode. Take navigation
+    // over manually so anchors work in both.
+    container.addEventListener("click", (e) => {
+      const anchor = e.target?.closest?.('a[href^="#"]');
+      if (!anchor || anchor.hasAttribute("data-uuid")) return;
+      const hash = anchor.getAttribute("href");
+      if (!hash || hash === "#") return;
+      e.preventDefault();
+
+      const idoc = container;
+      const view = idoc.defaultView;
+      let raw;
+      try { raw = decodeURIComponent(hash.slice(1)); } catch { raw = hash.slice(1); }
+      let target = null;
+      try { target = idoc.getElementById(raw); } catch { /* not found */ }
+      if (!target && raw) {
+        target = Array.from(idoc.getElementsByTagName("a")).find((a) => a.getAttribute("name") === raw) || null;
+      }
+      if (!target) return;
+
+      // Sync the hash so the document's own hashchange state (scroll-spy,
+      // deep-link highlighting, history) updates.
+      try { if (view) view.location.hash = hash; } catch { /* noop */ }
+
+      const renderedContainer = this.element?.querySelector(".almanach-rendered-container");
+      if (renderedContainer?.classList.contains("interactive")) {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
+      // Scaled mode: scroll the module container by the target's unscaled
+      // document position times the current render scale.
+      const docY = target.getBoundingClientRect().top + (view?.scrollY || 0);
+      renderedContainer?.scrollTo({
+        top: Math.max(0, docY * (this._currentScale || 1) - 12),
+        behavior: "smooth"
+      });
+    });
+
     // Right-click any image (static or dynamically added, e.g. workbench
     // panels) → fancy image menu. Delegated on the document so late-rendered
     // content is covered without rebinding.
@@ -1235,7 +1546,8 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
     if (fileInput) {
       fileInput.addEventListener("change", async (e) => {
         const file = e.target.files[0];
-        if (file) await this._loadHtmlFile(file);
+        if (file) await this._gateUnsavedChanges(() => this._loadHtmlFile(file));
+        e.target.value = ""; // allow re-uploading the same file
       });
     }
 
@@ -1254,7 +1566,7 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
         dropZone.classList.remove("drag-over");
         if (e.dataTransfer && e.dataTransfer.files.length > 0) {
           const file = e.dataTransfer.files[0];
-          await this._loadHtmlFile(file);
+          await this._gateUnsavedChanges(() => this._loadHtmlFile(file));
         }
       });
     }
@@ -1290,28 +1602,31 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
     }
   }
 
-  static #onSelectPage(event, target) {
+  static async #onSelectPage(event, target) {
     const pageId = target.dataset.pageId;
-    if (pageId) {
+    if (!pageId) return;
+    await this._gateUnsavedChanges(async () => {
       this._activePageId = pageId;
       this._zoomFactor = 1;
       this.render(true);
-    }
+    });
   }
 
   static async #onCreatePage(event, target) {
     if (!this._isEffectivelyEditable) return;
-    const doc = this.document;
-    const count = doc.pages.size + 1;
-    const created = await doc.createEmbeddedDocuments("JournalEntryPage", [{
-      name: `Page ${count}`,
-      type: "text",
-      text: { content: PLACEHOLDER_TEXT_CONTENT, format: 1 },
-      flags: { [MODULE_ID]: { [RAW_HTML_FLAG]: "<h1>New Page</h1><p>Start typing or paste HTML here.</p>" } }
-    }]);
-    this._activePageId = created[0].id;
-    this._zoomFactor = 1;
-    this.render(true);
+    await this._gateUnsavedChanges(async () => {
+      const doc = this.document;
+      const count = doc.pages.size + 1;
+      const created = await doc.createEmbeddedDocuments("JournalEntryPage", [{
+        name: `Page ${count}`,
+        type: "text",
+        text: { content: PLACEHOLDER_TEXT_CONTENT, format: 1 },
+        flags: { [MODULE_ID]: { [RAW_HTML_FLAG]: "<h1>New Page</h1><p>Start typing or paste HTML here.</p>" } }
+      }]);
+      this._activePageId = created[0].id;
+      this._zoomFactor = 1;
+      this.render(true);
+    });
   }
 
   static async #onDeletePage(event, target) {
@@ -1322,23 +1637,78 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
     if (!pageId) return;
     const page = doc.pages.get(pageId);
     if (!page) return;
-    try {
-      await doc.deleteEmbeddedDocuments("JournalEntryPage", [pageId]);
-    } catch (err) {
-      console.error("Cypher Almanach | Failed to delete page", err);
-      ui.notifications.error(`Failed to delete page "${page.name}".`);
-      return;
-    }
-    if (this._activePageId === pageId) this._activePageId = null;
-    this.render(true);
+    await this._gateUnsavedChanges(async () => {
+      try {
+        await doc.deleteEmbeddedDocuments("JournalEntryPage", [pageId]);
+      } catch (err) {
+        console.error("Cypher Almanach | Failed to delete page", err);
+        ui.notifications.error(`Failed to delete page "${page.name}".`);
+        return;
+      }
+      if (this._activePageId === pageId) this._activePageId = null;
+      this.render(true);
+    });
   }
 
-  static #onSetMode(event, target) {
+  static async #onSetMode(event, target) {
     const mode = target.dataset.mode;
     if (!mode) return;
     if (mode !== "preview" && !this._isEffectivelyEditable) return;
-    this._editorMode = mode;
-    this.render(true);
+    if (mode === this._editorMode) return;
+
+    // Leaving an edit mode with unsaved work? Gate first.
+    if ((this._editorMode === "wysiwyg" || this._editorMode === "code") && this._editorDirty) {
+      await this._gateUnsavedChanges(async () => {
+        await this._enterMode(mode);
+      });
+      return;
+    }
+
+    // Entering WYSIWYG on an interactive (scripted) document: the visual
+    // editor flattens full-document structure and strips scripts — route to
+    // the code editor unless the user insists.
+    if (mode === "wysiwyg") {
+      const page = this.document.pages.get(this._activePageId);
+      const raw = page ? getPageRawHtml(page) : "";
+      if (this._isInteractiveEligible(raw)) {
+        let choice;
+        try {
+          choice = await Dialog.wait({
+            title: "Interactive Document",
+            content: `<p>This page contains <strong>interactive scripts/styles</strong> (an uploaded HTML document). The visual editor cannot preserve full-document structure and may strip or flatten its scripts and styling.</p>
+                    <p class="notes">The HTML code editor keeps everything intact.</p>`,
+            buttons: {
+              code: {
+                icon: '<i class="fa-solid fa-code"></i>',
+                label: "Use HTML Editor",
+                callback: () => "code"
+              },
+              proceed: {
+                icon: '<i class="fa-solid fa-pen-nib"></i>',
+                label: "Proceed in WYSIWYG",
+                callback: () => "proceed"
+              },
+              cancel: {
+                icon: '<i class="fa-solid fa-xmark"></i>',
+                label: "Cancel",
+                callback: () => "cancel"
+              }
+            },
+            default: "code",
+            close: () => "cancel"
+          });
+        } catch {
+          choice = "cancel";
+        }
+        if (choice === "cancel") return;
+        if (choice === "code") {
+          await this._enterMode("code");
+          return;
+        }
+      }
+    }
+
+    await this._enterMode(mode);
   }
 
   static #onToggleFitMode(event, target) {
@@ -1362,6 +1732,24 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
     this._applyZoomLive();
   }
 
+  static #onToggleInteractive(event, target) {
+    const pageId = this._activePageId;
+    if (!pageId) return;
+    const page = this.document.pages.get(pageId);
+    const on = this._isInteractiveView(pageId, page ? getPageRawHtml(page) : "");
+    try {
+      localStorage.setItem(`almanach-interactive-${pageId}`, on ? "off" : "on");
+    } catch {
+      // private mode — toggle just won't persist
+    }
+    this.render(true);
+  }
+
+  static #onUpdateDocName(event, target) {
+    // The title input persists on "change" (wired in _onRender); this no-op
+    // silences the unregistered-action console warning for clicks on it.
+  }
+
   static #onToggleOverflowMenu(event, target) {
     event.preventDefault();
     event.stopPropagation();
@@ -1370,41 +1758,7 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
   }
 
   static async #onSaveContent(event, target) {
-    if (!this._isEffectivelyEditable || !this._activePageId) return;
-    const htmlEl = this.element;
-    const pageTitleInput = htmlEl.querySelector(".almanach-page-title-input");
-    const docNameInput = htmlEl.querySelector(".almanach-doc-name-input");
-
-    if (docNameInput && docNameInput.value.trim() && docNameInput.value.trim() !== this.document.name) {
-      await this.document.update({ name: docNameInput.value.trim() });
-    }
-
-    let newContent = null;
-    if (this._editorMode === "code") {
-      const textarea = htmlEl.querySelector(".almanach-raw-editor");
-      if (textarea) newContent = textarea.value;
-    } else if (this._editorMode === "wysiwyg") {
-      const wysiwyg = htmlEl.querySelector(".almanach-wysiwyg-editor");
-      if (wysiwyg) newContent = wysiwyg.innerHTML;
-    }
-
-    const doc = this.document;
-    const page = doc.pages.get(this._activePageId);
-    if (page) {
-      const extraUpdates = {};
-      if (pageTitleInput && pageTitleInput.value.trim()) extraUpdates["name"] = pageTitleInput.value.trim();
-
-      if (newContent !== null) {
-        await setPageRawHtml(page, newContent, extraUpdates);
-      } else if (Object.keys(extraUpdates).length) {
-        await page.update(extraUpdates);
-      }
-
-      ui.notifications.info(game.i18n.localize("CYPHER_ALMANACH.Notifications.Saved"));
-      this._editorMode = "preview";
-      this._zoomFactor = 1;
-      this.render(true);
-    }
+    await this._saveCurrentEditors({ toPreview: true });
   }
 
   static async #onCopyUuid(event, target) {
@@ -1649,7 +2003,7 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
             <span class="img-width-val">${cur.width}%</span>
           </div>
         </div>
-        <div class="form-group"
+        <div class="form-group">
           <label>Floating</label>
           <div class="form-fields">
             <select name="float">
@@ -1738,8 +2092,8 @@ class CypherAlmanachSheet extends HandlebarsApplicationMixin(DocumentSheetV2) {
     dialog.render(true);
   }
 
-  static #onCloseWindow(event, target) {
-    this.close();
+  static async #onCloseWindow(event, target) {
+    await this._gateUnsavedChanges(() => this.close());
   }
 
   static #onRollStat(event, target) {

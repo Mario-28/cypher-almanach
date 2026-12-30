@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.21.2
+
+- **Sticky menus/headers work in interactive view.** The module no longer forces `overflow-y: auto` onto the iframe's `<body>` when loading a scripted document — a body with non-visible overflow becomes a scroll container that never scrolls, which made `position: sticky` / fixed menus inside uploaded HTML stick to the body instead of the viewport (so they never engaged). The document now scrolls with completely native defaults. Interactive zoom is also only applied when actually zoomed (at 100% no `zoom` style is set, avoiding layout side effects on sticky/fixed elements).
+
+## 1.21.1
+
+- **In-document anchors work in the preview.** Clicking `a[href^="#..."]` links (TOCs, back-to-top, deep links inside uploaded HTML) now scrolls to the target in both render modes: in interactive view the iframe scrolls natively (`scrollIntoView`), in scaled view the sheet's scroll container is moved by the target's document position × the current zoom scale. The hash is synced to the iframe's location so the document's own scroll-spy / deep-link highlighting (hashchange listeners) keeps working, and old-style `<a name="...">` targets are resolved too.
+
+## 1.21.0
+
+- **Interactive view for scripted uploaded documents.** Pages whose raw HTML contains `<script>` tags (uploaded interactive compendium sheets, the Scene Workbench) now render in a native-scrolling viewport instead of the scaled/panned static rendering — the document scrolls inside the iframe like a browser tab, so its own UI works: sticky headers, live search, selects/filters, expand/collapse, scroll-spy, to-top buttons, hash deep links, keyboard shortcuts, and `beforeprint`/`afterprint` handlers. A new **Interactive** toggle (⚡) in the preview toolbar switches per page between interactive and classic scaled view; the choice is stored per page in localStorage and defaults to interactive for scripted pages. In interactive view zoom still works (applied as CSS `zoom` on the document root, reflowing instead of scaling) while fit-width/fit-page and click-panning step aside (the document owns its mouse events). Cypher roll triggers, the image right-click menu, Foundry content links, and the Scene Workbench autosave are still bound.
+- **Foundry content links inside uploaded docs.** Clicking any `a[data-uuid]` / `.content-link` inside a rendered document (including scripted ones) now opens the referenced journal page or item sheet in Foundry instead of navigating the iframe.
+- **Save works from the editors.** `Ctrl/Cmd+S` inside the WYSIWYG or code editor saves the page (previously only the Save button did, and only while its mode was active). The Save button now pulses gold while there are unsaved edits.
+- **Unsaved-changes gate.** Switching edit mode, switching pages, creating/deleting pages, uploading a file, or closing the window with unsaved edits now asks first: **Save & Continue / Discard / Cancel**. Entering WYSIWYG on a scripted page warns that the visual editor flattens scripts and offers the HTML code editor instead.
+- Fix: malformed `<div class="form-group">` in the image dialog; the document-title input's click no longer logs an unregistered-action warning.
+
 ## 1.20.0
 
 - **WYSIWYG image insert & edit.** New image button in the visual editor's toolbar opens a dialog with: image source via Foundry's file picker or a pasted URL/path, alt text, optional caption, a width slider (10–100 % of text width), and a floating mode — *Float left / Float right* wraps body text around the image, *no float* keeps it on its own row. Images are inserted as a `<figure class="almanach-img">` with inline float/margin styles, so the same wrapping renders inside the preview's bare srcdoc iframe (no module CSS in there). Double-click any image while editing to reopen the dialog and change source/size/float/caption or remove it. The caret position is remembered, so inserts land exactly where you were typing.

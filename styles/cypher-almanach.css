@@ -441,11 +441,41 @@
 
 .almanach-rendered-container.panning { cursor: grabbing; }
 
+/* Interactive view: the iframe scrolls natively inside its own viewport —
+ * no module-level panning (mousedown belongs to the document: selection,
+ * sliders, buttons), and the container doesn't scroll. */
+.almanach-rendered-container.interactive {
+  overflow: hidden;
+  cursor: default;
+}
+
+.almanach-rendered-iframe.interactive {
+  box-shadow: none;
+}
+
 .almanach-rendered-iframe {
   border: none;
   display: block;
   background: #ffffff;
   box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
+}
+
+/* Interactive toolbar toggle — active state mirrors the cyan mode-btn idiom. */
+.almanach-interactive-btn.active {
+  background: rgba(0, 240, 255, 0.2);
+  color: #00f0ff;
+  font-weight: 600;
+}
+
+/* Unsaved-changes indicator on the Save button. */
+.almanach-save-btn.dirty {
+  outline: 1px solid #e0b977;
+  animation: almanach-dirty-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes almanach-dirty-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(224, 185, 119, 0); }
+  50% { box-shadow: 0 0 12px 1px rgba(224, 185, 119, 0.45); }
 }
 
 .almanach-editor-wrapper, .almanach-wysiwyg-wrapper { display: flex; flex-direction: column; height: 100%; padding: 12px; gap: 8px; }
